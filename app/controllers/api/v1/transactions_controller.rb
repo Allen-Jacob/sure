@@ -2,33 +2,29 @@
 
 class Api::V1::TransactionsController < Api::V1::BaseController
   include Pagy::Backend
+  include Api::V1::TransactionLookup
+
+  NATURES = %w[income expense inflow outflow].freeze
+  INVALID_NATURE_MESSAGE = "nature must be one of: #{NATURES.join(", ")}".freeze
+  # The index `type` filter, as Transaction::Search natures.
+  TYPE_FILTER_NATURES = { "income" => "inflow", "expense" => "outflow" }.freeze
 
   # Ensure proper scope authorization for read vs write access
   before_action :ensure_read_scope, only: [ :index, :show ]
   before_action :ensure_create_scope, only: :create
-  before_action :ensure_write_scope, only: [ :update, :destroy, :split ]
-  before_action :set_transaction, only: [ :show, :update, :destroy, :split ]
+  before_action :ensure_write_scope, only: [ :update, :destroy ]
+  before_action :set_transaction, only: [ :show, :update, :destroy ]
+  # Outside index's catch-all rescue so a bad filter is a 404/422, not a 500.
+  before_action :set_search, only: :index
+  before_action :ensure_write_permission, only: [ :update, :destroy ]
+  # Outside the write actions' catch-all rescues for the same reason.
+  before_action :set_user_modified, only: [ :create, :update ]
 
   def index
-    family = current_resource_owner.family
-    accessible_account_ids = family.accounts
-      .accessible_by(current_resource_owner)
-      .where.not(status: "pending_deletion")
-      .select(:id)
-    transactions_query = family.transactions
-      .joins(:entry).where(entries: { account_id: accessible_account_ids })
-      .merge(Entry.excluding_split_parents)
-
-    # Apply filters
-    transactions_query = apply_filters(transactions_query)
-
-    # Apply search
-    transactions_query = apply_search(transactions_query) if params[:search].present?
-
-    # Include necessary associations for efficient queries
-    transactions_query = transactions_query.includes(
-      { entry: [ :account, { parent_entry: :entryable } ] },
-      { category: :parent }, :merchant, :tags,
+    transactions_query = @search.transactions_scope.includes(
+      { entry: :account },
+      :category, :tags,
+      merchant: { logo_attachment: :blob },
       transfer_as_outflow: { inflow_transaction: { entry: :account } },
       transfer_as_inflow: { outflow_transaction: { entry: :account } }
     ).reverse_chronological
@@ -42,6 +38,8 @@ class Api::V1::TransactionsController < Api::V1::BaseController
 
     # Make per_page available to the template
     @per_page = safe_per_page_param
+
+    @split_parent_entry_ids = split_parent_entry_ids_for(@transactions)
 
     # Rails will automatically use app/views/api/v1/transactions/index.json.jbuilder
     render :index
@@ -94,20 +92,27 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       return
     end
 
-    account = family.accounts.writable_by(current_resource_owner).find(account_id_param)
-    return unless validate_family_associations(family)
+    account = family.accounts.accessible_by(current_resource_owner).find(account_id_param)
+    return unless require_api_account_permission!(account, :write)
 
     if idempotency_key_requested? && (existing_entry = existing_idempotent_entry(account))
       return render_existing_idempotent_entry(existing_entry)
     end
+
+    return render_validation_error(INVALID_NATURE_MESSAGE) if invalid_nature?
+    return render_validation_error("tag_ids must be an array of tag ids") if malformed_tag_ids?
+    return render_validation_error("Unknown tag id") if unknown_tag_ids?
+    return render_validation_error("Unknown category id") if unknown_category_id?
+    return render_validation_error("Unknown merchant id") if unknown_merchant_id?
 
     @entry = account.entries.new(entry_params_for_create)
 
     if @entry.save
       @entry.lock_saved_attributes!
       @entry.transaction.lock_attr!(:tag_ids) if @entry.transaction.tags.any?
-      @entry.mark_user_modified! if user_modified_requested?
+      @entry.mark_user_modified! if @user_modified
       @entry.sync_account_later
+      @entry.apply_immediate_rules_later
 
       @transaction = @entry.transaction
       render :show, status: :created
@@ -125,11 +130,8 @@ class Api::V1::TransactionsController < Api::V1::BaseController
     else
       raise
     end
-  rescue ActiveRecord::RecordNotFound
-    render json: {
-      error: "not_found",
-      message: "Account not found"
-    }, status: :not_found
+  rescue ActiveRecord::RecordNotFound => e
+    handle_not_found(e)
   rescue => e
     Rails.logger.error "TransactionsController#create error: #{e.message}"
     Rails.logger.error e.backtrace.join("\n")
@@ -141,8 +143,6 @@ class Api::V1::TransactionsController < Api::V1::BaseController
   end
 
   def update
-    return unless validate_family_associations(current_resource_owner.family)
-
     if @entry.split_child? && split_child_financial_fields_changed?
       render json: { error: "validation_failed", message: "Split child amount, date, and type cannot be changed directly." }, status: :unprocessable_entity
       return
@@ -153,21 +153,38 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       return
     end
 
+    return render_validation_error(INVALID_NATURE_MESSAGE) if invalid_nature?
+    # The web UI hides amount and nature on a transfer: one leg alone cannot
+    # change them without breaking Transfer#transfer_has_opposite_amounts.
+    if @entry.transaction.transfer && transfer_amount_changed?
+      return render_validation_error("A transfer's amount and nature cannot be changed through one of its transactions")
+    end
+    return render_validation_error("tag_ids must be an array of tag ids") if malformed_tag_ids?
+    return render_validation_error("Unknown tag id") if tags_provided? && unknown_tag_ids?
+    return render_validation_error("Unknown category id") if unknown_category_id?
+    return render_validation_error("Unknown merchant id") if unknown_merchant_id?
+
+    rule_input = @entry.rule_input_snapshot
+    updated = false
+
     Entry.transaction do
       if @entry.update(entry_params_for_update)
+        sync_needed = @entry.saved_changes_affect_balances?
+
         # Handle tags separately - only when explicitly provided in the request
         # This allows clearing tags with tag_ids: [] while preserving tags when not specified
         if tags_provided?
-          @entry.transaction.tag_ids = transaction_params[:tag_ids] || []
+          @entry.transaction.tag_ids = requested_tag_ids
           @entry.transaction.save!
           @entry.transaction.lock_attr!(:tag_ids) if @entry.transaction.tags.any?
         end
 
-        @entry.sync_account_later
+        @entry.sync_account_later if sync_needed
         @entry.lock_saved_attributes!
-        @entry.mark_user_modified! if user_modified_requested?
+        @entry.mark_user_modified! if @user_modified
 
         @transaction = @entry.transaction
+        updated = true
         render :show
       else
         render json: {
@@ -178,6 +195,10 @@ class Api::V1::TransactionsController < Api::V1::BaseController
         raise ActiveRecord::Rollback
       end
     end
+
+    # After the commit, so the enqueue runs here and not in a deferred
+    # after-commit callback once the response is already rendered.
+    @entry.apply_immediate_rules_later(changed_from: rule_input) if updated
 
   rescue => e
     Rails.logger.error "TransactionsController#update error: #{e.message}"
@@ -195,13 +216,15 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       return
     end
 
-    @entry.destroy!
+    @entry.destroy_unless_split_part_transferred!
     @entry.sync_account_later
 
     render json: {
       message: "Transaction deleted successfully"
     }, status: :ok
 
+  rescue Entry::SplitPartTransferredError
+    render json: { error: "validation_failed", message: "A part of this split is linked as a transfer. Remove that transfer before you delete the transaction." }, status: :unprocessable_entity
   rescue => e
     Rails.logger.error "TransactionsController#destroy error: #{e.message}"
     Rails.logger.error e.backtrace.join("\n")
@@ -212,92 +235,79 @@ class Api::V1::TransactionsController < Api::V1::BaseController
     }, status: :internal_server_error
   end
 
-  def split
-    unless @transaction.splittable?
-      render json: {
-        error: "validation_failed",
-        message: "Transaction cannot be split"
-      }, status: :unprocessable_entity
-      return
-    end
-
-    splits = split_params.fetch(:splits, [])
-    if splits.size < 2
-      render json: {
-        error: "validation_failed",
-        message: "At least two split transactions are required"
-      }, status: :unprocessable_entity
-      return
-    end
-
-    if splits.any? { |item| item[:amount].blank? || item[:amount].to_d <= 0 }
-      render json: {
-        error: "validation_failed",
-        message: "Each split amount must be greater than zero"
-      }, status: :unprocessable_entity
-      return
-    end
-
-    category_ids = splits.filter_map { |item| item[:category_id].presence }.uniq
-    valid_category_ids = current_resource_owner.family.categories.where(id: category_ids).pluck(:id).map(&:to_s)
-    unless category_ids.map(&:to_s).all? { |id| valid_category_ids.include?(id) }
-      render json: {
-        error: "validation_failed",
-        message: "One or more categories are invalid"
-      }, status: :unprocessable_entity
-      return
-    end
-
-    direction = @entry.amount.negative? ? -1 : 1
-    requested_splits = splits.map do |item|
-      {
-        name: item[:name].presence || @entry.name,
-        amount: item[:amount].to_d.abs * direction,
-        category_id: item[:category_id].presence,
-        excluded: false
-      }
-    end
-    child_entries = Entry.transaction do
-      created_entries = @entry.split!(requested_splits)
-      created_entries.zip(requested_splits).each do |child, requested|
-        next if child.transaction.category_id.to_s == requested[:category_id].to_s
-
-        @entry.errors.add(:base, "A split category could not be saved")
-        raise ActiveRecord::RecordInvalid.new(@entry)
-      end
-      created_entries
-    end
-    @entry.sync_account_later
-    @transactions = child_entries.map { |child| child.transaction.reload }
-    render :split, status: :created
-  rescue ActiveRecord::RecordInvalid => e
-    render json: {
-      error: "validation_failed",
-      message: e.message,
-      errors: e.record.errors.full_messages
-    }, status: :unprocessable_entity
-  end
-
   private
 
     def set_transaction
-      raise ActiveRecord::RecordNotFound unless valid_uuid?(params[:id])
-
-      family = current_resource_owner.family
-      @transaction = family.transactions
-        .joins(entry: :account)
-        .merge(Account.accessible_by(current_resource_owner))
-        .find(params[:id])
-      @entry = @transaction.entry
-    rescue ActiveRecord::RecordNotFound
-      render json: {
-        error: "not_found",
-        message: "Transaction not found"
-      }, status: :not_found
+      load_accessible_transaction(params[:id])
     end
 
-    def ensure_read_scope
-      authorize_scope!(:read)
+    # Reading needs access to the account. Deleting, or changing anything
+    # outside the annotate fields, needs the write tier (AccountPolicy#update?);
+    # a member in the annotate tier may only change the AccountShare annotate
+    # fields (notes, category, merchant, tags), the same split the web UI
+    # applies in TransactionsController#permitted_entry_params. A refused request is a 403,
+    # not a silently trimmed update, so the client learns nothing was applied.
+    def ensure_write_permission
+      level = action_name == "update" && annotate_only_update? ? :annotate : :write
+
+      require_api_account_permission!(@entry.account, level, resource: "transaction")
+    end
+
+    # Judged on the permitted params, not raw params: keys outside
+    # transaction_params are ignored on update for every role (account_id
+    # included), so they cannot widen what an annotate-tier member changes.
+    def annotate_only_update?
+      transaction_params.except(
+        *AccountShare::ANNOTATE_ENTRY_ATTRIBUTES, *AccountShare::ANNOTATE_TRANSACTION_ATTRIBUTES
+      ).empty?
+    end
+
+    def accessible_account_ids
+      current_resource_owner.family.accounts
+        .accessible_by(current_resource_owner)
+        .where.not(status: "pending_deletion")
+        .select(:id)
+    end
+
+    # Parses the index filters into Transaction::Search, the query the web
+    # list runs. The API keeps every account the caller can read, disabled ones
+    # included, and also searches merchant names.
+    def set_search
+      @search = Transaction::Search.new(
+        current_resource_owner.family,
+        filters: {
+          account_id: uuid_filter_param(:account_id),
+          account_ids: uuid_list_filter_param(:account_ids),
+          category_id: uuid_filter_param(:category_id),
+          category_ids: uuid_list_filter_param(:category_ids),
+          merchant_id: uuid_filter_param(:merchant_id),
+          merchant_ids: uuid_list_filter_param(:merchant_ids),
+          tag_ids: uuid_list_filter_param(:tag_ids),
+          start_date: date_filter_param(:start_date),
+          end_date: date_filter_param(:end_date),
+          min_amount: decimal_filter_param(:min_amount),
+          max_amount: decimal_filter_param(:max_amount),
+          nature: TYPE_FILTER_NATURES[enum_filter_param(:type, TYPE_FILTER_NATURES.keys, ignore_case: true)],
+          search: string_filter_param(:search),
+          excluded: boolean_filter_param(:excluded),
+          active_accounts_only: false
+        },
+        accessible_account_ids:,
+        budget: requested_budget,
+        include_split_parents: boolean_filter_param(:exclude_split_parents) != true,
+        search_merchant_names: true
+      )
+    end
+
+    # Same visibility as GET /api/v1/budgets/:id: the household budget, the
+    # caller's own, or one its owner shared with the caller. Its rows stay
+    # within the caller's accessible accounts: a budget share does not share
+    # the owner's accounts.
+    def requested_budget
+      budget_id = uuid_filter_param(:budget_id)
+      return if budget_id.nil?
+
+      Budget.find_viewable(budget_id, user: current_resource_owner) || raise(ActiveRecord::RecordNotFound, "Budget not found")
     end
 
     def ensure_write_scope
@@ -310,118 +320,6 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       return true if current_scopes.include?("transactions:create")
 
       authorize_scope!(:write)
-    end
-
-    def validate_family_associations(family)
-      category_id = transaction_params[:category_id].presence
-      if category_id && !family.categories.exists?(id: category_id)
-        render_validation_error("Category does not belong to this family")
-        return false
-      end
-
-      merchant_id = transaction_params[:merchant_id].presence
-      if merchant_id && !family.merchants.exists?(id: merchant_id)
-        render_validation_error("Merchant does not belong to this family")
-        return false
-      end
-
-      tag_ids = Array(transaction_params[:tag_ids]).reject(&:blank?).map(&:to_s).uniq
-      if tag_ids.any? && family.tags.where(id: tag_ids).count != tag_ids.size
-        render_validation_error("One or more tags do not belong to this family")
-        return false
-      end
-
-      true
-    end
-
-    def apply_filters(query)
-      # Account filtering
-      if params[:account_id].present?
-        query = query.where(entries: { account_id: params[:account_id] })
-      end
-
-      if params[:account_ids].present?
-        account_ids = Array(params[:account_ids])
-        query = query.where(entries: { account_id: account_ids })
-      end
-
-      # Category filtering
-      if params[:category_id].present?
-        query = query.where(category_id: params[:category_id])
-      end
-
-      if params[:category_ids].present?
-        category_ids = Array(params[:category_ids])
-        query = query.where(category_id: category_ids)
-      end
-
-      # Merchant filtering
-      if params[:merchant_id].present?
-        query = query.where(merchant_id: params[:merchant_id])
-      end
-
-      if params[:merchant_ids].present?
-        merchant_ids = Array(params[:merchant_ids])
-        query = query.where(merchant_id: merchant_ids)
-      end
-
-      # Date range filtering
-      if params[:start_date].present?
-        query = query.where("entries.date >= ?", parse_date_param(:start_date))
-      end
-
-      if params[:end_date].present?
-        query = query.where("entries.date <= ?", parse_date_param(:end_date))
-      end
-
-      # Amount filtering
-      if params[:min_amount].present?
-        min_amount = decimal_filter_param(:min_amount)
-        query = query.where("entries.amount >= ?", min_amount)
-      end
-
-      if params[:max_amount].present?
-        max_amount = decimal_filter_param(:max_amount)
-        query = query.where("entries.amount <= ?", max_amount)
-      end
-
-      # Tag filtering
-      if params[:tag_ids].present?
-        tag_ids = Array(params[:tag_ids])
-        query = query.where(
-          id: query.joins(:tags).where(tags: { id: tag_ids }).distinct.select(:id)
-        )
-      end
-
-      # Transaction type filtering (income/expense)
-      if params[:type].present?
-        case params[:type].downcase
-        when "income"
-          query = query.where("entries.amount < 0")
-        when "expense"
-          query = query.where("entries.amount > 0")
-        end
-      end
-
-      query
-    end
-
-    def decimal_filter_param(key)
-      value = BigDecimal(params[key].to_s, exception: false)
-      raise Api::V1::BaseController::InvalidFilterError, "#{key} must be a number" unless value&.finite?
-
-      value
-    end
-
-    def apply_search(query)
-      search_term = "%#{params[:search]}%"
-
-      query
-        .left_joins(:merchant)
-        .where(
-          "entries.name ILIKE ? OR entries.notes ILIKE ? OR merchants.name ILIKE ?",
-          search_term, search_term, search_term
-        )
     end
 
     def transaction_params
@@ -437,12 +335,8 @@ class Api::V1::TransactionsController < Api::V1::BaseController
     # linked to a bank-sync provider (Plaid/SimpleFin/etc.), so the next
     # sync only links its external_id to the entry instead of overwriting
     # the category/name the client already set.
-    def user_modified_requested?
-      ActiveModel::Type::Boolean.new.cast(transaction_params[:user_modified])
-    end
-
-    def split_params
-      params.require(:split).permit(splits: [ :name, :amount, :category_id ])
+    def set_user_modified
+      @user_modified = boolean_filter_param(:user_modified, within: :transaction)
     end
 
     def account_id_param
@@ -460,7 +354,7 @@ class Api::V1::TransactionsController < Api::V1::BaseController
         entryable_attributes: {
           category_id: transaction_params[:category_id],
           merchant_id: transaction_params[:merchant_id],
-          tag_ids: transaction_params[:tag_ids] || []
+          tag_ids: requested_tag_ids
         }
       }
       if idempotency_key_requested?
@@ -473,10 +367,10 @@ class Api::V1::TransactionsController < Api::V1::BaseController
 
     def entry_params_for_update
       entryable_attributes = { id: @entry.entryable_id }
-      if transaction_params.key?(:category_id)
+      if transaction_params.key?(:category_id) && transaction_params[:category_id] != ""
         entryable_attributes[:category_id] = transaction_params[:category_id].presence
       end
-      if transaction_params.key?(:merchant_id)
+      if transaction_params.key?(:merchant_id) && transaction_params[:merchant_id] != ""
         entryable_attributes[:merchant_id] = transaction_params[:merchant_id].presence
       end
 
@@ -489,9 +383,11 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       entry_params[:date] = transaction_params[:date] if transaction_params.key?(:date)
       entry_params[:notes] = transaction_params[:notes] if transaction_params.key?(:notes)
 
-      # Only update amount if provided
+      # A nature without an amount applies to the stored amount.
       if transaction_params[:amount].present?
         entry_params[:amount] = calculate_signed_amount
+      elsif transaction_params[:nature].present?
+        entry_params[:amount] = calculate_signed_amount(@entry.amount)
       end
 
       entry_params
@@ -501,6 +397,69 @@ class Api::V1::TransactionsController < Api::V1::BaseController
     # This distinguishes between "user wants to update tags" vs "user didn't specify tags".
     def tags_provided?
       params[:transaction].key?(:tag_ids)
+    end
+
+    # Strong parameters drops a tag_ids of any other shape, which would read as
+    # "no tags" and clear them on update.
+    def malformed_tag_ids?
+      tag_ids = params.require(:transaction)[:tag_ids]
+      !(tag_ids.nil? || (tag_ids.is_a?(Array) && tag_ids.all?(String)))
+    end
+
+    # Tags belong to a family: ids are resolved through the caller's own, so
+    # another family's tag is refused like one that does not exist.
+    # An id that is not a UUID casts to nil and is unknown. It has to be refused
+    # here: with only such ids the list is [nil], and the collection writer
+    # would drop the nil and clear every tag.
+    def unknown_tag_ids?
+      ids = requested_tag_ids
+      return true if ids.include?(nil)
+
+      ids.any? && current_resource_owner.family.tags.where(id: ids).count != ids.size
+    end
+
+    # A client re-sends the ids it read back, so the category or merchant a
+    # transaction already holds is not refused: no new link is made.
+    def unknown_category_id?
+      raw = transaction_params[:category_id].presence
+      return false if raw.nil?
+
+      id = canonical_uuid(raw)
+      return true if id.nil?
+      return false if id == @entry&.transaction&.category_id
+
+      !current_resource_owner.family.categories.exists?(id: id)
+    end
+
+    # The family's own merchants, and provider merchants the caller can reach.
+    # A family merchant on a reachable transaction isn't enough: it may be
+    # another family's, linked before this check.
+    def unknown_merchant_id?
+      raw = transaction_params[:merchant_id].presence
+      return false if raw.nil?
+
+      id = canonical_uuid(raw)
+      return true if id.nil?
+      return false if id == @entry&.transaction&.merchant_id
+
+      family = current_resource_owner.family
+      !family.merchants.exists?(id: id) &&
+        !family.available_merchants_for(current_resource_owner).where(type: "ProviderMerchant").exists?(id: id)
+    end
+
+    # The lowercase hyphenated form Postgres stores, so an id resent in another
+    # case still matches the one a transaction holds. Nil for a non-UUID.
+    def canonical_uuid(value)
+      Category.type_for_attribute(:id).cast(value)
+    end
+
+    # The request's tag ids in canonical UUID form, each once. Postgres matches
+    # a UUID in any case, so one tag spelled two ways is one tag, and writing
+    # the raw list would store it twice.
+    def requested_tag_ids
+      @requested_tag_ids ||= Array(transaction_params[:tag_ids]).compact_blank
+        .map { |id| Tag.type_for_attribute(:id).cast(id) }
+        .uniq
     end
 
     def split_financial_fields_changed?
@@ -519,7 +478,7 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       end
 
       if transaction_params[:nature].present?
-        requested_nature = case transaction_params[:nature].downcase
+        requested_nature = case transaction_params[:nature].to_s.downcase
         when "income", "inflow" then "income"
         when "expense", "outflow" then "expense"
         else return true
@@ -576,33 +535,29 @@ class Api::V1::TransactionsController < Api::V1::BaseController
       render :show, status: :ok
     end
 
-    def calculate_signed_amount
-      amount = BigDecimal(transaction_params[:amount].to_s, exception: false)
+    def invalid_nature?
+      nature = transaction_params[:nature]
+      nature.present? && NATURES.exclude?(nature.to_s.downcase)
+    end
+
+    def transfer_amount_changed?
+      amount = entry_params_for_update[:amount]
+      amount.present? && amount.to_d != @entry.amount
+    end
+
+    def calculate_signed_amount(amount = nil)
+      amount ||= BigDecimal(transaction_params[:amount].to_s, exception: false)
       return nil unless amount&.finite?
+
       nature = transaction_params[:nature]
 
-      case nature&.downcase
+      case nature.to_s.downcase
       when "income", "inflow"
         -amount.abs  # Income is negative
       when "expense", "outflow"
         amount.abs   # Expense is positive
       else
         amount       # Use as provided
-      end
-    end
-
-    def safe_page_param
-      page = params[:page].to_i
-      page > 0 ? page : 1
-    end
-
-    def safe_per_page_param
-      per_page = params[:per_page].to_i
-      case per_page
-      when 1..100
-        per_page
-      else
-        25  # Default
       end
     end
 end

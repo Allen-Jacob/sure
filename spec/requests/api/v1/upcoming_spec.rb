@@ -2,7 +2,7 @@ require 'swagger_helper'
 
 RSpec.describe 'API V1 Upcoming', type: :request do
   let(:family) { Family.create!(name: 'Upcoming API', currency: 'CAD') }
-  let(:user) { family.users.create!(email: 'upcoming@example.com', password: 'password123', password_confirmation: 'password123') }
+  let(:user) { family.users.create!(email: 'upcoming@example.com', password: 'Password123!', password_confirmation: 'Password123!') }
   let(:api_key) do
     key = ApiKey.generate_secure_key
     ApiKey.create!(user: user, name: 'API Docs Key', key: key, scopes: %w[read_write], source: 'web')
@@ -50,9 +50,14 @@ RSpec.describe 'API V1 Upcoming', type: :request do
       }
       let(:series) do
         family.recurring_transactions.create!(name: 'Paycheck', amount: -1500, currency: 'CAD',
-          bill_type: 'income', expected_day_of_month: 15, next_expected_date: Date.current + 10, status: 'active')
+          bill_type: 'income', expected_day_of_month: 15, last_occurrence_date: Date.current,
+          next_expected_date: Date.current + 10, status: 'active')
       end
-      let(:id) { series.recurring_occurrences.scheduled.first!.id }
+      let(:occurrence) do
+        series.recurring_occurrences.create!(family: family, original_due_on: Date.current + 10,
+          due_on: Date.current + 10, currency: 'CAD')
+      end
+      let(:id) { occurrence.id }
       let(:body) { { expected_amount: '1500.25' } }
       response '200', 'amount adjusted' do
         schema '$ref' => '#/components/schemas/UpcomingOccurrence'
