@@ -14,8 +14,8 @@ RSpec.describe "API V1 Goals", type: :request do
   let(:user) do
     family.users.create!(
       email: "goals-api@example.com",
-      password: "password123",
-      password_confirmation: "password123"
+      password: "Password123!",
+      password_confirmation: "Password123!"
     )
   end
   let(:api_key) do
@@ -25,7 +25,7 @@ RSpec.describe "API V1 Goals", type: :request do
       name: "API Docs Key",
       key: key,
       display_key: key,
-      scopes: %w[read],
+      scopes: %w[read_write],
       source: "web"
     )
   end

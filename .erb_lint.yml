@@ -1,5 +1,9 @@
 EnableDefaultLinters: true
 linters:
+  FinalNewline:
+    # Prompt text keeps its intentional final newline behavior.
+    exclude:
+      - "app/prompts/**/*.txt.erb"
   Rubocop:
     enabled: true
     only: [Style/StringLiterals]
