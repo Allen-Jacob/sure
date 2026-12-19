@@ -3,6 +3,8 @@
 # through the dialogs in app/views/monobank_items. There is deliberately no
 # index/show/new/edit action: nothing links to them and they would have no template.
 class MonobankItemsController < ApplicationController
+  include SafeReturnPath
+
   before_action :set_monobank_item, only: [ :update, :destroy, :sync, :setup_accounts, :complete_account_setup ]
   before_action :require_admin!, only: [
     :create, :preload_accounts, :select_accounts, :link_accounts,
@@ -17,18 +19,18 @@ class MonobankItemsController < ApplicationController
 
     if @monobank_item.save
       @monobank_item.sync_later
-      render_provider_panel(:notice, t(".success"))
+      redirect_to settings_providers_path, notice: t(".success"), status: :see_other
     else
-      render_provider_panel_error(@monobank_item.errors.full_messages.join(", "))
+      render_provider_panel("monobank", alert: @monobank_item.errors.full_messages.join(", "))
     end
   end
 
   # Update connection settings (name/token/start date).
   def update
     if @monobank_item.update(update_params)
-      render_provider_panel(:notice, t(".success"))
+      render_provider_panel("monobank", notice: t(".success"))
     else
-      render_provider_panel_error(@monobank_item.errors.full_messages.join(", "))
+      render_provider_panel("monobank", alert: @monobank_item.errors.full_messages.join(", "))
     end
   end
 
@@ -68,6 +70,7 @@ class MonobankItemsController < ApplicationController
   # Trigger a manual sync unless one is already running.
   def sync
     @monobank_item.sync_later unless @monobank_item.syncing?
+    return render_provider_panel("monobank", notice: t("settings.providers.sync_provider_in_progress")) if provider_panel_form?
 
     respond_to do |format|
       format.html { redirect_back_or_to accounts_path }
@@ -91,7 +94,7 @@ class MonobankItemsController < ApplicationController
     @monobank_item = requested_monobank_item
 
     unless @monobank_item.credentials_configured?
-      redirect_to settings_providers_path, alert: t(".no_credentials_configured")
+      frame_redirect_to settings_providers_path, alert: t(".no_credentials_configured")
       return
     end
 
@@ -342,9 +345,6 @@ class MonobankItemsController < ApplicationController
 
     # Create and sync a Sure account from a Monobank account snapshot.
     def create_account_from_monobank(monobank_account, account_type)
-      # Linking an account clears any prior skip so a future unlink re-prompts for setup.
-      monobank_account.update!(ignored: false) if monobank_account.ignored?
-
       balance = monobank_account.current_balance || 0
       subtype = if account_type == "Depository" && monobank_account.suggested_account_type == account_type
         monobank_account.suggested_subtype
@@ -362,69 +362,5 @@ class MonobankItemsController < ApplicationController
         },
         skip_initial_sync: true
       )
-    end
-
-    # Re-render the providers settings panel (Turbo) or redirect with a flash.
-    def render_provider_panel(flash_type, message)
-      if turbo_frame_request?
-        flash.now[flash_type] = message
-        @monobank_items = Current.family.monobank_items.active.ordered
-        render turbo_stream: [
-          turbo_stream.replace(
-            "monobank-providers-panel",
-            partial: "settings/providers/monobank_panel",
-            locals: { monobank_items: @monobank_items }
-          ),
-          *flash_notification_stream_items
-        ]
-      else
-        redirect_to settings_providers_path, { flash_type => message, status: :see_other }
-      end
-    end
-
-    # Re-render the providers panel with an error (Turbo) or redirect with alert.
-    def render_provider_panel_error(message)
-      @error_message = message
-      if turbo_frame_request?
-        render turbo_stream: turbo_stream.replace(
-          "monobank-providers-panel",
-          partial: "settings/providers/monobank_panel",
-          locals: { error_message: @error_message }
-        ), status: :unprocessable_entity
-      else
-        redirect_to settings_providers_path, alert: @error_message, status: :see_other
-      end
-    end
-
-    # Validate the return_to param as a safe in-app relative path, or nil.
-    def safe_return_to_path
-      return nil if params[:return_to].blank?
-
-      return_to = params[:return_to].to_s.strip
-      return nil unless return_to.start_with?("/")
-      return nil if return_to[1] == "/" || return_to[1] == "\\"
-      return nil if return_to.include?("\\") || return_to.match?(/[[:cntrl:]]/)
-      return nil if encoded_path_separator?(return_to)
-
-      uri = URI.parse(return_to)
-      return nil unless uri.relative?
-
-      Rails.application.routes.recognize_path(uri.path, method: :get)
-
-      return_to
-    rescue URI::InvalidURIError, ActionController::RoutingError
-      nil
-    end
-
-    # True if the path's second char is a percent-encoded slash/backslash
-    # (used to block protocol-relative redirect bypasses).
-    def encoded_path_separator?(return_to)
-      encoded_second_character = return_to[1, 3]
-      return false unless encoded_second_character&.start_with?("%")
-
-      decoded = URI.decode_www_form_component(encoded_second_character)
-      decoded == "/" || decoded == "\\"
-    rescue ArgumentError
-      true
     end
 end
