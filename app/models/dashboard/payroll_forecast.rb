@@ -14,7 +14,12 @@ module Dashboard
       :scheduled_hours, :pay_period_start, :pay_period_end
     )
 
-    PlannerSource = Data.define(:display_name)
+    PlannerSource = Data.define(:display_name) do
+      # Calendar forecasts recur even when only one paid period is available.
+      def one_off?
+        false
+      end
+    end
     PlannerOccurrence = Data.define(
       :recurring_transaction_id, :due_on, :resolved_expected_amount_money,
       :recurring_transaction

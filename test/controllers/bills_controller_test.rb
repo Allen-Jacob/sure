@@ -1563,7 +1563,7 @@ class BillsControllerTest < ActionDispatch::IntegrationTest
       "the stale column date must not appear anywhere on the page")
   end
 
-  test "the paycheck view renders when Agendrix is the only income source" do
+  test "the overview and paycheck views render with a limited Agendrix income forecast" do
     calendar_url = "https://app.agendrix.com/api/calendar/11111111-2222-3333-4444-555555555555.ics"
     @user.update_dashboard_cash_plan_settings({
       "work_calendar_url" => calendar_url,
@@ -1573,8 +1573,14 @@ class BillsControllerTest < ActionDispatch::IntegrationTest
       "pay_cycle_days" => 14
     })
     calendar = mock
-    Dashboard::PayrollCalendar.expects(:new).with(url: calendar_url).returns(calendar)
-    calendar.stubs(:hours_between).returns(40.to_d)
+    Dashboard::PayrollCalendar.stubs(:new).with(url: calendar_url).returns(calendar)
+    calendar.stubs(:hours_between).returns(0.to_d)
+    calendar.stubs(:hours_between).with(Date.current, Date.current + 13).returns(40.to_d)
+    calendar.stubs(:hours_between).with(Date.current + 14, Date.current + 27).returns(40.to_d)
+
+    get bills_url
+
+    assert_response :success
 
     get bills_url(view: "paycheck")
 
